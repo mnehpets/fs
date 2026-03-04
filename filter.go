@@ -1,0 +1,196 @@
+package fs
+
+import (
+	iofs "io/fs"
+	"path"
+	"strings"
+	"sync"
+)
+
+// FilterMode controls how a FilterFS treats a file.
+// Zero means the rule does not apply.
+type FilterMode int
+
+const (
+	// Disallowed causes Open to return an error for matching files,
+	// making them appear non-existent.
+	Disallowed FilterMode = iota + 1
+	// Unlisted hides matching files from ReadDir results but still allows Open.
+	Unlisted
+)
+
+// FilterRule classifies a file by name and a lazy stat function.
+// stat calls Lstat on the underlying FS; it is memoised and only invoked if the rule needs it.
+// If the underlying FS does not implement fs.ReadLinkFS, stat returns (nil, nil).
+// It returns the applicable FilterMode, or 0 if the rule does not apply.
+type FilterRule func(name string, stat func() (iofs.FileInfo, error)) (FilterMode, error)
+
+// FilterFS wraps an fs.FS to hide or block files based on rules.
+type FilterFS struct {
+	base  iofs.FS
+	rules []FilterRule
+}
+
+// FilterOption configures a FilterFS.
+type FilterOption func(*FilterFS)
+
+// WithRule adds a custom FilterRule.
+func WithRule(r FilterRule) FilterOption {
+	return func(f *FilterFS) {
+		f.rules = append(f.rules, r)
+	}
+}
+
+// WithDotfiles applies mode to files whose names begin with ".".
+func WithDotfiles(mode FilterMode) FilterOption {
+	return WithRule(func(name string, _ func() (iofs.FileInfo, error)) (FilterMode, error) {
+		if name != "." && strings.HasPrefix(name, ".") {
+			return mode, nil
+		}
+		return 0, nil
+	})
+}
+
+// WithSymlinks applies mode to symbolic links.
+// Has no effect if the underlying fs.FS does not implement fs.ReadLinkFS.
+func WithSymlinks(mode FilterMode) FilterOption {
+	return WithRule(func(_ string, stat func() (iofs.FileInfo, error)) (FilterMode, error) {
+		fi, err := stat()
+		if err != nil {
+			return 0, err
+		}
+		if fi == nil || fi.Mode()&iofs.ModeSymlink == 0 {
+			return 0, nil
+		}
+		return mode, nil
+	})
+}
+
+// WithGlob applies mode to files whose base name matches pattern.
+// Returns an error if pattern is not a valid path.Match pattern.
+func WithGlob(pattern string, mode FilterMode) (FilterOption, error) {
+	// Validate the pattern.
+	if _, err := path.Match(pattern, ""); err != nil {
+		return nil, err
+	}
+	return WithRule(func(name string, _ func() (iofs.FileInfo, error)) (FilterMode, error) {
+		matched, err := path.Match(pattern, name)
+		if err != nil || !matched {
+			return 0, err
+		}
+		return mode, nil
+	}), nil
+}
+
+// NewFilterFS wraps base with the given filter options.
+func NewFilterFS(base iofs.FS, opts ...FilterOption) *FilterFS {
+	f := &FilterFS{base: base}
+	for _, opt := range opts {
+		opt(f)
+	}
+	return f
+}
+
+// lazyStat returns a memoised Lstat function for name in f.base.
+// If f.base does not implement fs.ReadLinkFS, the returned func returns (nil, nil).
+func (f *FilterFS) lazyStat(name string) func() (iofs.FileInfo, error) {
+	return sync.OnceValues(func() (iofs.FileInfo, error) {
+		rl, ok := f.base.(iofs.ReadLinkFS)
+		if !ok {
+			return nil, nil
+		}
+		return rl.Lstat(name)
+	})
+}
+
+// modeFor returns the first non-zero FilterMode from f.rules for the given file.
+func (f *FilterFS) modeFor(basename string, stat func() (iofs.FileInfo, error)) (FilterMode, error) {
+	for _, r := range f.rules {
+		mode, err := r(basename, stat)
+		if err != nil {
+			return 0, err
+		}
+		if mode != 0 {
+			return mode, nil
+		}
+	}
+	return 0, nil
+}
+
+// Open implements fs.FS.
+func (f *FilterFS) Open(name string) (iofs.File, error) {
+	mode, err := f.modeFor(path.Base(name), f.lazyStat(name))
+	if err != nil {
+		return nil, &iofs.PathError{Op: "open", Path: name, Err: err}
+	}
+	if mode == Disallowed {
+		return nil, &iofs.PathError{Op: "open", Path: name, Err: iofs.ErrNotExist}
+	}
+	file, err := f.base.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &filteredFile{File: file, fsys: f, path: name}, nil
+}
+
+// ReadDir implements fs.ReadDirFS.
+func (f *FilterFS) ReadDir(name string) ([]iofs.DirEntry, error) {
+	file, err := f.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return file.(*filteredFile).ReadDir(-1)
+}
+
+// filteredFile wraps fs.File and filters ReadDir results.
+type filteredFile struct {
+	iofs.File
+	fsys   *FilterFS
+	path   string
+	cached []iofs.DirEntry
+	loaded bool
+	offset int
+}
+
+func (ff *filteredFile) ReadDir(n int) ([]iofs.DirEntry, error) {
+	if !ff.loaded {
+		rdf, ok := ff.File.(interface {
+			ReadDir(int) ([]iofs.DirEntry, error)
+		})
+		if !ok {
+			return nil, &iofs.PathError{Op: "readdir", Path: ff.path, Err: iofs.ErrInvalid}
+		}
+		all, err := rdf.ReadDir(-1)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range all {
+			fullpath := path.Join(ff.path, e.Name())
+			mode, merr := ff.fsys.modeFor(e.Name(), ff.fsys.lazyStat(fullpath))
+			if merr != nil {
+				return nil, merr
+			}
+			if mode != Disallowed && mode != Unlisted {
+				ff.cached = append(ff.cached, e)
+			}
+		}
+		ff.loaded = true
+	}
+
+	remaining := len(ff.cached) - ff.offset
+	if n <= 0 {
+		entries := ff.cached[ff.offset:]
+		ff.offset = len(ff.cached)
+		return entries, nil
+	}
+	if remaining == 0 {
+		return nil, errEOF
+	}
+	if n > remaining {
+		n = remaining
+	}
+	entries := ff.cached[ff.offset : ff.offset+n]
+	ff.offset += n
+	return entries, nil
+}
