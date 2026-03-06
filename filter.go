@@ -93,6 +93,9 @@ func NewFilterFS(base iofs.FS, opts ...FilterOption) *FilterFS {
 
 // lazyStat returns a memoised Lstat function for name in f.base.
 // If f.base does not implement fs.ReadLinkFS, the returned func returns (nil, nil).
+// The cached value lives only for the duration of the single modeFor call that
+// created it; each call to modeFor creates a fresh lazyStat, so there is no
+// risk of rules observing stale metadata across separate Open or ReadDir calls.
 func (f *FilterFS) lazyStat(name string) func() (iofs.FileInfo, error) {
 	return sync.OnceValues(func() (iofs.FileInfo, error) {
 		rl, ok := f.base.(iofs.ReadLinkFS)
@@ -104,7 +107,10 @@ func (f *FilterFS) lazyStat(name string) func() (iofs.FileInfo, error) {
 }
 
 // modeFor returns the first non-zero FilterMode from f.rules for the given file.
-func (f *FilterFS) modeFor(basename string, stat func() (iofs.FileInfo, error)) (FilterMode, error) {
+// It constructs a fresh lazyStat for fullpath so that the stat cache is
+// scoped to this call and cannot escape to other filtering decisions.
+func (f *FilterFS) modeFor(basename, fullpath string) (FilterMode, error) {
+	stat := f.lazyStat(fullpath)
 	for _, r := range f.rules {
 		mode, err := r(basename, stat)
 		if err != nil {
@@ -119,7 +125,7 @@ func (f *FilterFS) modeFor(basename string, stat func() (iofs.FileInfo, error)) 
 
 // Open implements fs.FS.
 func (f *FilterFS) Open(name string) (iofs.File, error) {
-	mode, err := f.modeFor(path.Base(name), f.lazyStat(name))
+	mode, err := f.modeFor(path.Base(name), name)
 	if err != nil {
 		return nil, &iofs.PathError{Op: "open", Path: name, Err: err}
 	}
@@ -131,6 +137,19 @@ func (f *FilterFS) Open(name string) (iofs.File, error) {
 		return nil, err
 	}
 	return &filteredFile{File: file, fsys: f, path: name}, nil
+}
+
+// Stat implements fs.StatFS.
+// It returns ErrNotExist for Disallowed files; Unlisted files are still stat-able.
+func (f *FilterFS) Stat(name string) (iofs.FileInfo, error) {
+	mode, err := f.modeFor(path.Base(name), name)
+	if err != nil {
+		return nil, &iofs.PathError{Op: "stat", Path: name, Err: err}
+	}
+	if mode == Disallowed {
+		return nil, &iofs.PathError{Op: "stat", Path: name, Err: iofs.ErrNotExist}
+	}
+	return iofs.Stat(f.base, name)
 }
 
 // ReadDir implements fs.ReadDirFS.
@@ -167,7 +186,7 @@ func (ff *filteredFile) ReadDir(n int) ([]iofs.DirEntry, error) {
 		}
 		for _, e := range all {
 			fullpath := path.Join(ff.path, e.Name())
-			mode, merr := ff.fsys.modeFor(e.Name(), ff.fsys.lazyStat(fullpath))
+			mode, merr := ff.fsys.modeFor(e.Name(), fullpath)
 			if merr != nil {
 				return nil, merr
 			}
