@@ -42,16 +42,25 @@ func (fi *ttInfo) ModTime() time.Time  { return time.Time{} }
 func (fi *ttInfo) IsDir() bool         { return false }
 func (fi *ttInfo) Sys() any            { return nil }
 
+// funcTreeFile adapts two functions to the fs.TreeFile interface, for use in tests.
+type funcTreeFile struct {
+	stat func() (iofs.FileInfo, error)
+	open func() (iofs.File, error)
+}
+
+func (f *funcTreeFile) Stat() (iofs.FileInfo, error) { return f.stat() }
+func (f *funcTreeFile) Open() (iofs.File, error)     { return f.open() }
+
 // addTT adds a static file to tree for use in tests.
 func addTT(t *testing.T, tree *fs.TreeFS, fpath, content string) {
 	t.Helper()
 	data := []byte(content)
 	name := path.Base(fpath)
 	info := &ttInfo{name: name, size: int64(len(data))}
-	err := tree.Add(fpath,
-		func() (iofs.FileInfo, error) { return info, nil },
-		func() (iofs.File, error) { return newTTFile(name, data), nil },
-	)
+	err := tree.Add(fpath, &funcTreeFile{
+		stat: func() (iofs.FileInfo, error) { return info, nil },
+		open: func() (iofs.File, error) { return newTTFile(name, data), nil },
+	})
 	must(t, err)
 }
 
@@ -69,9 +78,49 @@ func TestTreeFS_FSTestSuite(t *testing.T) {
 
 func TestTreeFS_Add_InvalidPath(t *testing.T) {
 	tree := fs.NewTreeFS()
-	for _, p := range []string{".", "/abs", "../escape", ""} {
-		if err := tree.Add(p, nil, nil); err == nil {
+	for _, p := range []string{
+		".",          // root itself
+		"",           // empty
+		"/abs",       // absolute
+		"..",         // dotdot at root
+		"../escape",  // dotdot traversal
+		"./a",        // leading dot component
+		"a/.",        // trailing dot component
+		"a/..",       // trailing dotdot component
+		"a/./b",      // dot in middle
+		"a/../b",     // dotdot in middle
+	} {
+		if err := tree.Add(p, nil); err == nil {
 			t.Errorf("Add(%q): expected error", p)
+		}
+	}
+}
+
+func TestTreeFS_DotPaths_ReadOps(t *testing.T) {
+	tree := fs.NewTreeFS()
+	addTT(t, tree, "a/b.txt", "x")
+
+	dodgy := []string{
+		"..",
+		"../a",
+		"./a",
+		"a/.",
+		"a/..",
+		"a/./b.txt",
+		"a/../a/b.txt",
+	}
+	for _, p := range dodgy {
+		if _, err := tree.Open(p); !errors.Is(err, iofs.ErrInvalid) {
+			t.Errorf("Open(%q): expected ErrInvalid, got %v", p, err)
+		}
+		if _, err := tree.Stat(p); !errors.Is(err, iofs.ErrInvalid) {
+			t.Errorf("Stat(%q): expected ErrInvalid, got %v", p, err)
+		}
+		if _, err := tree.ReadDir(p); !errors.Is(err, iofs.ErrInvalid) {
+			t.Errorf("ReadDir(%q): expected ErrInvalid, got %v", p, err)
+		}
+		if _, err := tree.Lookup(p); !errors.Is(err, iofs.ErrInvalid) {
+			t.Errorf("Lookup(%q): expected ErrInvalid, got %v", p, err)
 		}
 	}
 }
@@ -79,7 +128,7 @@ func TestTreeFS_Add_InvalidPath(t *testing.T) {
 func TestTreeFS_Add_Duplicate(t *testing.T) {
 	tree := fs.NewTreeFS()
 	addTT(t, tree, "f.txt", "a")
-	if err := tree.Add("f.txt", nil, nil); err == nil {
+	if err := tree.Add("f.txt", nil); err == nil {
 		t.Error("Add duplicate: expected error")
 	}
 }
@@ -143,10 +192,10 @@ func TestTreeFS_ReadDir_OnFile(t *testing.T) {
 func TestTreeFS_StatFuncError(t *testing.T) {
 	tree := fs.NewTreeFS()
 	sentinel := errors.New("stat failed")
-	must(t, tree.Add("f.txt",
-		func() (iofs.FileInfo, error) { return nil, sentinel },
-		func() (iofs.File, error) { return newTTFile("f.txt", nil), nil },
-	))
+	must(t, tree.Add("f.txt", &funcTreeFile{
+		stat: func() (iofs.FileInfo, error) { return nil, sentinel },
+		open: func() (iofs.File, error) { return newTTFile("f.txt", nil), nil },
+	}))
 
 	// Stat propagates the error.
 	if _, err := tree.Stat("f.txt"); !errors.Is(err, sentinel) {
@@ -164,10 +213,10 @@ func TestTreeFS_OpenFuncError(t *testing.T) {
 	tree := fs.NewTreeFS()
 	sentinel := errors.New("open failed")
 	info := &ttInfo{name: "f.txt", size: 0}
-	must(t, tree.Add("f.txt",
-		func() (iofs.FileInfo, error) { return info, nil },
-		func() (iofs.File, error) { return nil, sentinel },
-	))
+	must(t, tree.Add("f.txt", &funcTreeFile{
+		stat: func() (iofs.FileInfo, error) { return info, nil },
+		open: func() (iofs.File, error) { return nil, sentinel },
+	}))
 	if _, err := tree.Open("f.txt"); !errors.Is(err, sentinel) {
 		t.Errorf("Open: expected sentinel error, got %v", err)
 	}
@@ -178,13 +227,13 @@ func TestTreeFS_OpenerCalledPerOpen(t *testing.T) {
 	data := []byte("hello")
 	calls := 0
 	info := &ttInfo{name: "f.txt", size: int64(len(data))}
-	must(t, tree.Add("f.txt",
-		func() (iofs.FileInfo, error) { return info, nil },
-		func() (iofs.File, error) {
+	must(t, tree.Add("f.txt", &funcTreeFile{
+		stat: func() (iofs.FileInfo, error) { return info, nil },
+		open: func() (iofs.File, error) {
 			calls++
 			return newTTFile("f.txt", data), nil
 		},
-	))
+	}))
 
 	f1, err := tree.Open("f.txt")
 	must(t, err)
@@ -205,5 +254,32 @@ func TestTreeFS_OpenerCalledPerOpen(t *testing.T) {
 	must(t, err)
 	if string(got) != "hello" {
 		t.Errorf("f2 got %q, want %q", got, "hello")
+	}
+}
+
+func TestTreeFS_Lookup(t *testing.T) {
+	tree := fs.NewTreeFS()
+
+	// Lookup returns the exact TreeFile that was registered.
+	tf := &funcTreeFile{
+		stat: func() (iofs.FileInfo, error) { return &ttInfo{name: "f.txt"}, nil },
+		open: func() (iofs.File, error) { return newTTFile("f.txt", nil), nil },
+	}
+	must(t, tree.Add("f.txt", tf))
+	got, err := tree.Lookup("f.txt")
+	must(t, err)
+	if got != tf {
+		t.Error("Lookup: returned different TreeFile than registered")
+	}
+
+	// Lookup on a synthesised directory returns an error.
+	addTT(t, tree, "dir/g.txt", "x")
+	if _, err := tree.Lookup("dir"); err == nil {
+		t.Error("Lookup dir: expected error")
+	}
+
+	// Lookup on a missing path returns ErrNotExist.
+	if _, err := tree.Lookup("nope.txt"); !errors.Is(err, iofs.ErrNotExist) {
+		t.Errorf("Lookup missing: expected ErrNotExist, got %v", err)
 	}
 }

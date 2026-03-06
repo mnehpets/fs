@@ -28,10 +28,19 @@ func (m *MemFS) Add(fpath string, data []byte, mode iofs.FileMode) error {
 		mode:    mode,
 		modTime: time.Now(),
 	}
-	return m.TreeFS.Add(fpath,
-		func() (iofs.FileInfo, error) { return info, nil },
-		func() (iofs.File, error) { return &memRegularFile{info: info, Reader: *bytes.NewReader(data)}, nil },
-	)
+	return m.TreeFS.Add(fpath, &memTreeFile{info: info, data: data})
+}
+
+// -- TreeFile implementation --
+
+type memTreeFile struct {
+	info *memFileInfo
+	data []byte
+}
+
+func (f *memTreeFile) Stat() (iofs.FileInfo, error) { return f.info, nil }
+func (f *memTreeFile) Open() (iofs.File, error) {
+	return &memRegularFile{info: f.info, Reader: *bytes.NewReader(f.data)}, nil
 }
 
 // -- fs.File for regular files --

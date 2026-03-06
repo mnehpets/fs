@@ -9,7 +9,16 @@ import (
 	"time"
 )
 
-// TreeFS is a read-only fs.FS where each file is backed by caller-supplied functions.
+// TreeFile is the interface that wraps the two methods TreeFS needs from a file.
+// Stat is called on demand to produce FileInfo; it may be called multiple times.
+// Open is called on each Open to produce a fresh, independent fs.File.
+// Callers may implement richer interfaces on their TreeFile types; use Lookup to retrieve them.
+type TreeFile interface {
+	Stat() (iofs.FileInfo, error)
+	Open() (iofs.File, error)
+}
+
+// TreeFS is a read-only fs.FS where each file is backed by a caller-supplied TreeFile.
 // Call Add to register files; intermediate directories are synthesised automatically.
 type TreeFS struct {
 	root *treeNode
@@ -20,73 +29,78 @@ func NewTreeFS() *TreeFS {
 	return &TreeFS{root: &treeNode{children: make(map[string]*treeNode)}}
 }
 
-// Add registers a regular file at fpath. Directories cannot be added directly;
-// any intermediate directories in fpath are synthesised automatically.
-// stat is called on demand to produce FileInfo; it may be called multiple times.
-// open is called on each Open to produce a fresh, independent fs.File.
+// Add registers a regular file at fpath backed by file. Directories cannot be added
+// directly; any intermediate directories in fpath are synthesised automatically.
 // Returns an error if the path is invalid or a file already exists at that path.
-func (t *TreeFS) Add(fpath string, stat func() (iofs.FileInfo, error), open func() (iofs.File, error)) error {
+func (t *TreeFS) Add(fpath string, file TreeFile) error {
 	if !iofs.ValidPath(fpath) || fpath == "." {
 		return errors.New("fs: invalid path: " + fpath)
 	}
-	parts := strings.Split(fpath, "/")
 	cur := t.root
-	for _, part := range parts[:len(parts)-1] {
-		child, ok := cur.children[part]
-		if !ok {
-			child = &treeNode{children: make(map[string]*treeNode)}
-			cur.children[part] = child
-		} else if !child.isDir() {
-			return errors.New("fs: not a directory: " + part)
+	var name string
+	for part := range strings.SplitSeq(fpath, "/") {
+		if name != "" {
+			child, ok := cur.children[name]
+			if !ok {
+				child = &treeNode{children: make(map[string]*treeNode)}
+				cur.children[name] = child
+			} else if !child.isDir() {
+				return errors.New("fs: not a directory: " + name)
+			}
+			cur = child
 		}
-		cur = child
+		name = part
 	}
-	name := parts[len(parts)-1]
 	if _, ok := cur.children[name]; ok {
 		return errors.New("fs: already exists: " + fpath)
 	}
-	cur.children[name] = &treeNode{stat: stat, open: open}
+	cur.children[name] = &treeNode{file: file}
 	return nil
+}
+
+// Lookup returns the TreeFile registered at fpath, allowing callers to access
+// any additional methods their implementation provides beyond the TreeFile interface.
+// Returns an error if the path is invalid, does not exist, or refers to a directory.
+func (t *TreeFS) Lookup(fpath string) (TreeFile, error) {
+	node, err := t.resolve("lookup", fpath)
+	if err != nil {
+		return nil, err
+	}
+	if node.isDir() {
+		return nil, &iofs.PathError{Op: "lookup", Path: fpath, Err: errors.New("is a directory")}
+	}
+	return node.file, nil
 }
 
 // Open implements fs.FS.
 func (t *TreeFS) Open(name string) (iofs.File, error) {
-	if !iofs.ValidPath(name) {
-		return nil, &iofs.PathError{Op: "open", Path: name, Err: iofs.ErrInvalid}
-	}
-	node, err := t.lookup(name)
+	node, err := t.resolve("open", name)
 	if err != nil {
-		return nil, &iofs.PathError{Op: "open", Path: name, Err: err}
+		return nil, err
 	}
 	if node.isDir() {
 		return &treeDirFile{name: path.Base(name), node: node}, nil
 	}
-	return node.open()
+	return node.file.Open()
 }
 
 // Stat implements fs.StatFS.
 func (t *TreeFS) Stat(name string) (iofs.FileInfo, error) {
-	if !iofs.ValidPath(name) {
-		return nil, &iofs.PathError{Op: "stat", Path: name, Err: iofs.ErrInvalid}
-	}
-	node, err := t.lookup(name)
+	node, err := t.resolve("stat", name)
 	if err != nil {
-		return nil, &iofs.PathError{Op: "stat", Path: name, Err: err}
+		return nil, err
 	}
 	if node.isDir() {
 		return &treeDirInfo{name: path.Base(name)}, nil
 	}
-	return node.stat()
+	return node.file.Stat()
 }
 
 // ReadDir implements fs.ReadDirFS.
 func (t *TreeFS) ReadDir(name string) ([]iofs.DirEntry, error) {
-	if !iofs.ValidPath(name) {
-		return nil, &iofs.PathError{Op: "readdir", Path: name, Err: iofs.ErrInvalid}
-	}
-	node, err := t.lookup(name)
+	node, err := t.resolve("readdir", name)
 	if err != nil {
-		return nil, &iofs.PathError{Op: "readdir", Path: name, Err: err}
+		return nil, err
 	}
 	if !node.isDir() {
 		return nil, &iofs.PathError{Op: "readdir", Path: name, Err: errors.New("not a directory")}
@@ -103,12 +117,23 @@ func (t *TreeFS) ReadDir(name string) ([]iofs.DirEntry, error) {
 	return entries, nil
 }
 
+func (t *TreeFS) resolve(op, name string) (*treeNode, error) {
+	if !iofs.ValidPath(name) {
+		return nil, &iofs.PathError{Op: op, Path: name, Err: iofs.ErrInvalid}
+	}
+	node, err := t.lookup(name)
+	if err != nil {
+		return nil, &iofs.PathError{Op: op, Path: name, Err: err}
+	}
+	return node, nil
+}
+
 func (t *TreeFS) lookup(name string) (*treeNode, error) {
 	if name == "." {
 		return t.root, nil
 	}
 	cur := t.root
-	for _, part := range strings.Split(name, "/") {
+	for part := range strings.SplitSeq(name, "/") {
 		child, ok := cur.children[part]
 		if !ok {
 			return nil, iofs.ErrNotExist
@@ -121,9 +146,8 @@ func (t *TreeFS) lookup(name string) (*treeNode, error) {
 // -- internal tree --
 
 type treeNode struct {
-	stat     func() (iofs.FileInfo, error) // non-nil iff file
-	open     func() (iofs.File, error)    // non-nil iff file
-	children map[string]*treeNode        // non-nil iff dir
+	file     TreeFile               // non-nil iff file
+	children map[string]*treeNode  // non-nil iff dir
 }
 
 func (n *treeNode) isDir() bool { return n.children != nil }
@@ -176,7 +200,7 @@ func treeEntryFromNode(name string, node *treeNode) iofs.DirEntry {
 	if node.isDir() {
 		return &treeDirEntry{name: name}
 	}
-	return &treeFileEntry{name: name, stat: node.stat}
+	return &treeFileEntry{name: name, file: node.file}
 }
 
 // -- FileInfo for directories --
@@ -201,16 +225,16 @@ func (e *treeDirEntry) Info() (iofs.FileInfo, error) { return &treeDirInfo{name:
 
 type treeFileEntry struct {
 	name string
-	stat func() (iofs.FileInfo, error)
+	file TreeFile
 }
 
 func (e *treeFileEntry) Name() string  { return e.name }
 func (e *treeFileEntry) IsDir() bool   { return false }
 func (e *treeFileEntry) Type() iofs.FileMode {
-	fi, err := e.stat()
+	fi, err := e.file.Stat()
 	if err != nil {
 		return 0
 	}
 	return fi.Mode().Type()
 }
-func (e *treeFileEntry) Info() (iofs.FileInfo, error) { return e.stat() }
+func (e *treeFileEntry) Info() (iofs.FileInfo, error) { return e.file.Stat() }
