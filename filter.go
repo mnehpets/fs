@@ -19,11 +19,12 @@ const (
 	Unlisted
 )
 
-// FilterRule classifies a file by name and a lazy stat function.
-// stat calls Lstat on the underlying FS; it is memoised and only invoked if the rule needs it.
-// If the underlying FS does not implement fs.ReadLinkFS, stat returns (nil, nil).
+// FilterRule classifies a file by its path relative to the root of the filesystem
+// and a lazy stat function. stat calls Lstat on the underlying FS; it is memoised
+// and only invoked if the rule needs it. If the underlying FS does not implement
+// fs.ReadLinkFS, stat returns (nil, nil).
 // It returns the applicable FilterMode, or 0 if the rule does not apply.
-type FilterRule func(name string, stat func() (iofs.FileInfo, error)) (FilterMode, error)
+type FilterRule func(path string, stat func() (iofs.FileInfo, error)) (FilterMode, error)
 
 // FilterFS wraps an fs.FS to hide or block files based on rules.
 type FilterFS struct {
@@ -41,10 +42,11 @@ func WithRule(r FilterRule) FilterOption {
 	}
 }
 
-// WithDotfiles applies mode to files whose names begin with ".".
+// WithDotfiles applies mode to files whose base name begins with ".".
 func WithDotfiles(mode FilterMode) FilterOption {
-	return WithRule(func(name string, _ func() (iofs.FileInfo, error)) (FilterMode, error) {
-		if name != "." && strings.HasPrefix(name, ".") {
+	return WithRule(func(p string, _ func() (iofs.FileInfo, error)) (FilterMode, error) {
+		base := path.Base(p)
+		if base != "." && strings.HasPrefix(base, ".") {
 			return mode, nil
 		}
 		return 0, nil
@@ -66,15 +68,16 @@ func WithSymlinks(mode FilterMode) FilterOption {
 	})
 }
 
-// WithGlob applies mode to files whose base name matches pattern.
+// WithGlob applies mode to files whose path (relative to the root of the filesystem)
+// matches pattern. Use path.Base to match only the base name component.
 // Returns an error if pattern is not a valid path.Match pattern.
 func WithGlob(pattern string, mode FilterMode) (FilterOption, error) {
 	// Validate the pattern.
 	if _, err := path.Match(pattern, ""); err != nil {
 		return nil, err
 	}
-	return WithRule(func(name string, _ func() (iofs.FileInfo, error)) (FilterMode, error) {
-		matched, err := path.Match(pattern, name)
+	return WithRule(func(p string, _ func() (iofs.FileInfo, error)) (FilterMode, error) {
+		matched, err := path.Match(pattern, p)
 		if err != nil || !matched {
 			return 0, err
 		}
@@ -106,13 +109,13 @@ func (f *FilterFS) lazyStat(name string) func() (iofs.FileInfo, error) {
 	})
 }
 
-// modeFor returns the first non-zero FilterMode from f.rules for the given file.
-// It constructs a fresh lazyStat for fullpath so that the stat cache is
-// scoped to this call and cannot escape to other filtering decisions.
-func (f *FilterFS) modeFor(basename, fullpath string) (FilterMode, error) {
+// modeFor returns the first non-zero FilterMode from f.rules for the given path.
+// It constructs a fresh lazyStat so that the stat cache is scoped to this call
+// and cannot escape to other filtering decisions.
+func (f *FilterFS) modeFor(fullpath string) (FilterMode, error) {
 	stat := f.lazyStat(fullpath)
 	for _, r := range f.rules {
-		mode, err := r(basename, stat)
+		mode, err := r(fullpath, stat)
 		if err != nil {
 			return 0, err
 		}
@@ -125,7 +128,7 @@ func (f *FilterFS) modeFor(basename, fullpath string) (FilterMode, error) {
 
 // Open implements fs.FS.
 func (f *FilterFS) Open(name string) (iofs.File, error) {
-	mode, err := f.modeFor(path.Base(name), name)
+	mode, err := f.modeFor(name)
 	if err != nil {
 		return nil, &iofs.PathError{Op: "open", Path: name, Err: err}
 	}
@@ -142,7 +145,7 @@ func (f *FilterFS) Open(name string) (iofs.File, error) {
 // Stat implements fs.StatFS.
 // It returns ErrNotExist for Disallowed files; Unlisted files are still stat-able.
 func (f *FilterFS) Stat(name string) (iofs.FileInfo, error) {
-	mode, err := f.modeFor(path.Base(name), name)
+	mode, err := f.modeFor(name)
 	if err != nil {
 		return nil, &iofs.PathError{Op: "stat", Path: name, Err: err}
 	}
@@ -186,7 +189,7 @@ func (ff *filteredFile) ReadDir(n int) ([]iofs.DirEntry, error) {
 		}
 		for _, e := range all {
 			fullpath := path.Join(ff.path, e.Name())
-			mode, merr := ff.fsys.modeFor(e.Name(), fullpath)
+			mode, merr := ff.fsys.modeFor(fullpath)
 			if merr != nil {
 				return nil, merr
 			}
