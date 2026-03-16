@@ -2,6 +2,7 @@ package fs_test
 
 import (
 	"errors"
+	"io"
 	iofs "io/fs"
 	"testing"
 	"testing/fstest"
@@ -184,6 +185,57 @@ func TestFilterFS_Symlinks_NoReadLinkFS(t *testing.T) {
 	f := fs.NewFilterFS(base(t), fs.WithSymlinks(fs.Disallowed))
 	if _, err := f.Open("visible.txt"); err != nil {
 		t.Errorf("Open(visible.txt): unexpected error: %v", err)
+	}
+}
+
+func TestFilterFS_Seek(t *testing.T) {
+	f := fs.NewFilterFS(base(t))
+	file, err := f.Open("visible.txt")
+	must(t, err)
+	defer file.Close()
+
+	rs, ok := file.(io.ReadSeeker)
+	if !ok {
+		t.Fatal("filteredFile does not implement io.ReadSeeker")
+	}
+	// Read all content, then seek back to start and read again.
+	first, err := io.ReadAll(rs)
+	must(t, err)
+	if _, err := rs.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	second, err := io.ReadAll(rs)
+	must(t, err)
+	if string(first) != string(second) {
+		t.Errorf("content mismatch after seek: %q vs %q", first, second)
+	}
+}
+
+// noSeekFile wraps an fs.File and removes io.Seeker.
+type noSeekFile struct{ iofs.File }
+
+// noSeekFS wraps an fs.FS and returns noSeekFile from Open.
+type noSeekFS struct{ iofs.FS }
+
+func (ns noSeekFS) Open(name string) (iofs.File, error) {
+	f, err := ns.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return noSeekFile{f}, nil
+}
+
+func TestFilterFS_Seek_Unsupported(t *testing.T) {
+	f := fs.NewFilterFS(noSeekFS{base(t)})
+	file, err := f.Open("visible.txt")
+	must(t, err)
+	defer file.Close()
+
+	if s, ok := file.(io.Seeker); ok {
+		_, err := s.Seek(0, io.SeekStart)
+		if !errors.Is(err, iofs.ErrInvalid) {
+			t.Errorf("Seek on non-seeker: expected ErrInvalid, got %v", err)
+		}
 	}
 }
 

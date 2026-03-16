@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"io"
 	iofs "io/fs"
 	"path"
 	"strings"
@@ -173,6 +174,14 @@ type filteredFile struct {
 	cached []iofs.DirEntry
 	loaded bool
 	offset int
+}
+
+func (ff *filteredFile) Seek(offset int64, whence int) (int64, error) {
+	s, ok := ff.File.(io.Seeker)
+	if !ok {
+		return 0, &iofs.PathError{Op: "seek", Path: ff.path, Err: iofs.ErrInvalid}
+	}
+	return s.Seek(offset, whence)
 }
 
 func (ff *filteredFile) ReadDir(n int) ([]iofs.DirEntry, error) {
