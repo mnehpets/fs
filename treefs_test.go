@@ -257,6 +257,87 @@ func TestTreeFS_OpenerCalledPerOpen(t *testing.T) {
 	}
 }
 
+func TestTreeFS_Update(t *testing.T) {
+	tree := fs.NewTreeFS()
+	addTT(t, tree, "f.txt", "original")
+
+	newInfo := &ttInfo{name: "f.txt", size: 7}
+	newFile := &funcTreeFile{
+		stat: func() (iofs.FileInfo, error) { return newInfo, nil },
+		open: func() (iofs.File, error) { return newTTFile("f.txt", []byte("updated")), nil },
+	}
+	must(t, tree.Update("f.txt", newFile))
+
+	got, err := tree.Lookup("f.txt")
+	must(t, err)
+	if got != newFile {
+		t.Error("Update: Lookup returned wrong TreeFile")
+	}
+}
+
+func TestTreeFS_Update_Dir(t *testing.T) {
+	tree := fs.NewTreeFS()
+	addTT(t, tree, "dir/f.txt", "x")
+	if err := tree.Update("dir", nil); err == nil {
+		t.Error("Update dir: expected error")
+	}
+}
+
+func TestTreeFS_Update_NotExist(t *testing.T) {
+	tree := fs.NewTreeFS()
+	if err := tree.Update("nope.txt", nil); !errors.Is(err, iofs.ErrNotExist) {
+		t.Errorf("Update missing: want ErrNotExist, got %v", err)
+	}
+}
+
+func TestTreeFS_Remove(t *testing.T) {
+	tree := fs.NewTreeFS()
+	addTT(t, tree, "f.txt", "hello")
+	addTT(t, tree, "dir/g.txt", "world")
+
+	must(t, tree.Remove("f.txt"))
+	if _, err := tree.Open("f.txt"); !errors.Is(err, iofs.ErrNotExist) {
+		t.Errorf("after Remove: Open want ErrNotExist, got %v", err)
+	}
+
+	// dir/g.txt untouched
+	if _, err := tree.Open("dir/g.txt"); err != nil {
+		t.Errorf("after Remove: unrelated file should still be open-able: %v", err)
+	}
+}
+
+func TestTreeFS_Remove_PrunesDir(t *testing.T) {
+	tree := fs.NewTreeFS()
+	addTT(t, tree, "dir/f.txt", "x")
+
+	must(t, tree.Remove("dir/f.txt"))
+	if _, err := tree.Stat("dir"); !errors.Is(err, iofs.ErrNotExist) {
+		t.Errorf("after Remove: pruned dir should not exist, got %v", err)
+	}
+}
+
+func TestTreeFS_Remove_Dir(t *testing.T) {
+	tree := fs.NewTreeFS()
+	addTT(t, tree, "dir/f.txt", "x")
+	if err := tree.Remove("dir"); err == nil {
+		t.Error("Remove dir: expected error")
+	}
+}
+
+func TestTreeFS_Remove_NotExist(t *testing.T) {
+	tree := fs.NewTreeFS()
+	if err := tree.Remove("nope.txt"); !errors.Is(err, iofs.ErrNotExist) {
+		t.Errorf("Remove missing: want ErrNotExist, got %v", err)
+	}
+}
+
+func TestTreeFS_Remove_InvalidPath(t *testing.T) {
+	tree := fs.NewTreeFS()
+	if err := tree.Remove("../escape"); !errors.Is(err, iofs.ErrInvalid) {
+		t.Errorf("Remove invalid: want ErrInvalid, got %v", err)
+	}
+}
+
 func TestTreeFS_Lookup(t *testing.T) {
 	tree := fs.NewTreeFS()
 
